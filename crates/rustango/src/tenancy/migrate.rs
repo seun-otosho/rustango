@@ -672,7 +672,7 @@ pub async fn migrate_one_tenant<DB: TenantDb>(
     // how to build a `search_path`-scoped pool for it. Route the same
     // way the batch does.
     #[cfg(feature = "postgres")]
-    if org.storage_mode == StorageMode::Schema {
+    if matches!(org.storage_mode, StorageMode::Schema | StorageMode::Shared) {
         let pg_pools = (pools as &dyn std::any::Any)
             .downcast_ref::<TenantPools<sqlx::Postgres>>()
             .ok_or_else(|| {
@@ -973,9 +973,14 @@ async fn run_for_one_tenant(
     let project_progress = chain_observer(observer, &org.slug, Chain::Project);
     let mode = org.storage_mode;
     match mode {
-        StorageMode::Schema => {
+        StorageMode::Schema | StorageMode::Shared => {
             let schema = org.effective_schema().to_owned();
             let timeout = pools.pool_config().database_pool_acquire_timeout;
+            let shared = mode == StorageMode::Shared;
+            if shared {
+                // The first shared tenant makes the schema; the rest adopt it.
+                super::shared::ensure_schema(pools.registry(), &schema).await?;
+            }
             let pool = build_schema_scoped_pool(registry_url, &schema, timeout).await?;
             // Framework tenant tables (rustango_users/roles/permissions/…)
             // come from the system-app migrations and MUST be applied
@@ -1035,11 +1040,24 @@ async fn run_for_one_tenant(
                     applied.len()
                 )));
             }
-            // Tables this run made, or made outside rustango, reach the tenant role.
-            if let Err(e) = pools.ensure_tenant_role(&schema).await {
-                pool.close().await;
-                return Err(e);
-            }
+            // Shared: scope every table this run made (or an earlier one
+            // missed) by tenant, then seed through the tenant's own RLS pool
+            // so each shared tenant gets its own catalog rows.
+            let dbpool = if shared {
+                let id = super::shared::tenant_id(org)?;
+                if let Err(e) = super::shared::secure_tables(pools.registry(), &schema, id).await {
+                    pool.close().await;
+                    return Err(e);
+                }
+                crate::sql::Pool::Postgres(pools.scoped_pool(org).await?)
+            } else {
+                // Tables this run made, or made outside rustango, reach the tenant role.
+                if let Err(e) = pools.ensure_tenant_role(&schema).await {
+                    pool.close().await;
+                    return Err(e);
+                }
+                dbpool
+            };
             // Data seeders (rows, not DDL — kept): CRUD permission
             // codenames for every registered model (#61) + the
             // content-type catalog (#89). Idempotent.

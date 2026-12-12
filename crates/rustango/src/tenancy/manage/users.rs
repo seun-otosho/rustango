@@ -690,6 +690,27 @@ pub(super) async fn scoped_tenant<DB: TenantDb>(
                 )))
             }
         }
+        // Through the tenant's RLS pool: the registry login would see every tenant's users.
+        StorageMode::Shared => {
+            #[cfg(feature = "postgres")]
+            {
+                let pg = (pools as &dyn std::any::Any)
+                    .downcast_ref::<crate::tenancy::TenantPools<sqlx::Postgres>>()
+                    .ok_or_else(|| {
+                        TenancyError::Validation(format!(
+                            "tenant `{slug}` is shared-mode but the registry is not Postgres"
+                        ))
+                    })?;
+                let pool = pg.scoped_pool(&org).await?;
+                Ok((rustango::sql::Pool::Postgres(pool), org))
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                Err(TenancyError::Validation(format!(
+                    "tenant `{slug}` is shared-mode but `postgres` feature is off"
+                )))
+            }
+        }
         StorageMode::Database => {
             let pool = pools.database_pool_for_org(&org).await?;
             Ok((DB::into_pool((*pool).clone()), org))

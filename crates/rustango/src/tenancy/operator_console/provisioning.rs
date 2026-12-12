@@ -201,6 +201,9 @@ fn request_from_form(
         (StorageMode::Schema, _) => {
             TenantStorage::Schema(field("schema_name").map(ToOwned::to_owned))
         }
+        (StorageMode::Shared, _) => {
+            TenantStorage::Shared(field("schema_name").map(ToOwned::to_owned))
+        }
         (_, Some("server")) => TenantStorage::Database(DatabaseSource::Server(
             field("server")
                 .ok_or("Choose the saved database server to create the database on.")?
@@ -508,6 +511,7 @@ pub(super) async fn provision_resume(
     // Only the slug and mode matter: a resume keeps the row's storage.
     let storage = match org.storage_mode {
         StorageMode::Schema => provision::TenantStorage::Schema(org.schema_name.clone()),
+        StorageMode::Shared => provision::TenantStorage::Shared(org.schema_name.clone()),
         StorageMode::Database => provision::TenantStorage::Database(DatabaseSource::Url(
             org.database_url.clone().unwrap_or_default(),
         )),

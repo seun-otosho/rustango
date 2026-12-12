@@ -166,6 +166,14 @@ async fn target_with<DB: TenantDb>(
     migrator: Option<&MigratorLogin>,
     setup: Setup,
 ) -> Result<Option<Target>, TenancyError> {
+    // ponytail: v2 has no RLS pass yet; refuse rather than migrate unscoped.
+    if org.storage_mode == StorageMode::Shared {
+        return Err(TenancyError::Validation(format!(
+            "tenant `{}` is shared-mode, which the v2 migration engine does not support yet \
+             — migrate it with the v1 engine",
+            org.slug
+        )));
+    }
     if org.storage_mode == StorageMode::Schema {
         #[cfg(feature = "postgres")]
         {
@@ -1217,7 +1225,7 @@ pub(crate) async fn prune_gate<DB: TenantDb>(
     // Schema tenants share the registry database, so never run `every_database`.
     let orgs: Vec<Org> = orgs
         .into_iter()
-        .filter(|o| c.target == Chain::Tenant || o.storage_mode != StorageMode::Schema)
+        .filter(|o| c.target == Chain::Tenant || o.storage_mode == StorageMode::Database)
         .collect();
     for org in &orgs {
         let t = match target_as(pools, org, registry_url, None).await {

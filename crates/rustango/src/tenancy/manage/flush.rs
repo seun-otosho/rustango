@@ -44,6 +44,17 @@ pub(super) async fn flush_cmd<W: Write + Send, DB: TenantDb>(
     let org = super::api::find_org(pools, &slug)
         .await?
         .ok_or_else(|| TenancyError::Validation(format!("tenant `{slug}` not found")))?;
+    // Shared: TRUNCATE would empty every tenant's rows. Delete this one's only.
+    #[cfg(feature = "postgres")]
+    if org.storage_mode == crate::tenancy::StorageMode::Shared {
+        let pg = (pools as &dyn std::any::Any)
+            .downcast_ref::<crate::tenancy::TenantPools<sqlx::Postgres>>()
+            .ok_or_else(|| TenancyError::Validation("shared mode needs a Postgres registry".into()))?;
+        let tenant = pg.scoped_pool(&org).await?;
+        let n = crate::tenancy::shared::delete_tenant_rows(&tenant, org.effective_schema()).await?;
+        writeln!(w, "flushed tenant `{slug}`: {n} row(s) deleted (shared mode)")?;
+        return Ok(());
+    }
     let scoped = pools.operator_pool_dyn(&org).await?.0;
     // Same name the scoped pool's `search_path` uses.
     let schema = org.own_schema();

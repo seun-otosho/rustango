@@ -127,6 +127,10 @@ pub enum TenantStorage {
     Schema(Option<String>),
     /// A database of its own.
     Database(DatabaseSource),
+    /// Rows in tables shared with other shared-mode tenants, kept apart by
+    /// row-level security. The schema is [`super::SHARED_SCHEMA`] when
+    /// `None`. Postgres only.
+    Shared(Option<String>),
 }
 
 /// Where a database-mode tenant's database comes from.
@@ -158,6 +162,7 @@ impl TenantStorage {
         match self {
             Self::Schema(_) => StorageMode::Schema,
             Self::Database(_) => StorageMode::Database,
+            Self::Shared(_) => StorageMode::Shared,
         }
     }
 }
@@ -905,7 +910,8 @@ async fn provision_reported<DB: TenantDb>(
     //
     // Before the row, not after: a failed `INSERT` must not leave an
     // orphan schema behind. An existing schema is refused (#2394).
-    provision_storage(pools, schema.as_ref(), rep).await?;
+    let shared = request.mode() == StorageMode::Shared;
+    provision_storage(pools, schema.as_ref(), shared, rep).await?;
 
     // ---- 4. Register the org ----
     rep.step(ProvisionStep::RegisterOrg, Progress::Started)
@@ -915,7 +921,8 @@ async fn provision_reported<DB: TenantDb>(
     let org_id = match super::org_host::insert_org(&registry, &mut org).await {
         Ok(id) => id,
         Err(e) => {
-            if let Some(schema) = &schema {
+            // Never a shared schema: other tenants' rows live there.
+            if let Some(schema) = schema.as_ref().filter(|_| !shared) {
                 release_schema(pools, schema).await;
             }
             return rep.fail(ProvisionStep::RegisterOrg, e).await;
@@ -1212,6 +1219,7 @@ pub(crate) async fn schema_rights_refusal(registry: &crate::sql::Pool) -> Option
 async fn provision_storage<DB: TenantDb>(
     pools: &TenantPools<DB>,
     schema_name: Option<&SchemaName>,
+    shared: bool,
     rep: &Reporter<'_>,
 ) -> Result<(), TenancyError> {
     // `schema_name_for` is `Some` exactly in schema mode.
@@ -1226,7 +1234,12 @@ async fn provision_storage<DB: TenantDb>(
 
     rep.step(ProvisionStep::ProvisionStorage, Progress::Started)
         .await;
-    if let Err(e) = provision_schema(pools, schema).await {
+    let made = if shared {
+        provision_shared(pools, schema.as_str()).await
+    } else {
+        provision_schema(pools, schema).await
+    };
+    if let Err(e) = made {
         return rep.fail(ProvisionStep::ProvisionStorage, e).await;
     }
     rep.step(ProvisionStep::ProvisionStorage, Progress::Ok)
@@ -1623,7 +1636,7 @@ pub(crate) async fn checked_request(
         .validate_storage_mode(normalized.mode())
         .map_err(|m| TenancyError::Validation(m.to_owned()))?;
     let source = match &normalized.storage {
-        TenantStorage::Schema(_) => CheckedSource::Schema,
+        TenantStorage::Schema(_) | TenantStorage::Shared(_) => CheckedSource::Schema,
         TenantStorage::Database(DatabaseSource::Url(reference)) => CheckedSource::Url(
             vet_database_url(reference, secrets, registry, Some(registry_url)).await?,
         ),
@@ -2154,6 +2167,9 @@ pub(crate) fn schema_name_for(request: &ProvisionRequest) -> Option<String> {
             Some(crate::core::tenant::effective_schema(name.as_deref(), &request.slug).to_owned())
         }
         TenantStorage::Database(_) => None,
+        TenantStorage::Shared(name) => {
+            Some(name.clone().unwrap_or_else(|| super::SHARED_SCHEMA.to_owned()))
+        }
     }
 }
 
@@ -2232,6 +2248,23 @@ pub(crate) async fn provision_schema<DB: TenantDb>(
             "schema mode is not available on this server — choose the database storage mode".into(),
         ))
     }
+}
+
+/// Make or adopt the shared schema and its app role. Unlike
+/// [`provision_schema`], an existing schema is expected: every shared
+/// tenant after the first finds it there.
+pub(crate) async fn provision_shared<DB: TenantDb>(
+    pools: &TenantPools<DB>,
+    schema: &str,
+) -> Result<(), TenancyError> {
+    #[cfg(feature = "postgres")]
+    if let Some(pg) = (pools as &dyn std::any::Any).downcast_ref::<TenantPools<sqlx::Postgres>>() {
+        return super::shared::ensure_schema(pg.registry(), schema).await;
+    }
+    let _ = (pools, schema);
+    Err(TenancyError::Validation(
+        "shared mode needs a Postgres registry — choose the database storage mode".into(),
+    ))
 }
 
 /// Drop the schema [`provision_schema`] just made when its `Org` row failed,

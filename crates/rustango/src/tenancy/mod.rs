@@ -115,6 +115,8 @@ pub mod permissions {
 }
 mod pools;
 #[cfg(feature = "postgres")]
+pub(crate) mod shared;
+#[cfg(feature = "postgres")]
 pub(crate) mod schema_role;
 #[cfg(feature = "postgres")]
 pub use schema_role::{ROLE_SECRET_ENV, ROLE_SECRET_PREVIOUS_ENV};
@@ -200,7 +202,7 @@ pub use crate::auth::user::User;
 #[doc(hidden)]
 pub use crate::core::tenant::{
     org_generation, BackendKind, Org, OrgGeneration, RequestTenant, StorageMode, TenantPathPrefix,
-    TenantSlug,
+    TenantSlug, SHARED_SCHEMA,
 };
 #[cfg(feature = "mcp")]
 pub use agents::{

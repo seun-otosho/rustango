@@ -92,6 +92,10 @@ impl CreateTenantOpts {
                 Ok(TenantStorage::Schema(self.schema_name.clone()))
             }
             (StorageMode::Schema, _, _) => bad("schema mode takes no database URL or server"),
+            (StorageMode::Shared, None, None) => {
+                Ok(TenantStorage::Shared(self.schema_name.clone()))
+            }
+            (StorageMode::Shared, _, _) => bad("shared mode takes no database URL or server"),
             (StorageMode::Database, Some(url), None) => {
                 Ok(TenantStorage::Database(DatabaseSource::Url(url.clone())))
             }
@@ -232,6 +236,7 @@ pub async fn create_tenant_if_missing<DB: TenantDb>(
     let mode = existing.storage_mode;
     let storage = match mode {
         StorageMode::Schema => TenantStorage::Schema(existing.schema_name.clone()),
+        StorageMode::Shared => TenantStorage::Shared(existing.schema_name.clone()),
         StorageMode::Database => TenantStorage::Database(DatabaseSource::Url(
             existing.database_url.clone().unwrap_or_default(),
         )),

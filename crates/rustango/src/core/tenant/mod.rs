@@ -7,7 +7,7 @@ mod request;
 
 pub use org::generation as org_generation;
 pub(crate) use org::{effective_schema, redacted_url, BadOrgRow};
-pub use org::{BackendKind, Org, OrgGeneration, StorageMode};
+pub use org::{BackendKind, Org, OrgGeneration, StorageMode, SHARED_SCHEMA};
 pub(crate) use request::{
     store_dispatched, store_org, DispatchedOrg, MountedResolver, RequestPool, Resolving,
 };

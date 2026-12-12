@@ -421,7 +421,8 @@ fn parse_create_tenant_args(
     }
     out.storage = match (mode, database_url, server) {
         (StorageMode::Schema, None, None) => TenantStorage::Schema(schema_name),
-        (StorageMode::Schema, _, _) => {
+        (StorageMode::Shared, None, None) => TenantStorage::Shared(schema_name),
+        (StorageMode::Schema | StorageMode::Shared, _, _) => {
             return bad("--database-url and --server need --mode database")
         }
         (StorageMode::Database, Some(_), Some(_)) => {

@@ -109,6 +109,8 @@ pub mod org_host;
 pub(crate) mod password;
 mod pools;
 #[cfg(feature = "postgres")]
+pub(crate) mod shared;
+#[cfg(feature = "postgres")]
 pub(crate) mod schema_role;
 #[cfg(feature = "postgres")]
 pub use schema_role::{ROLE_SECRET_ENV, ROLE_SECRET_PREVIOUS_ENV};

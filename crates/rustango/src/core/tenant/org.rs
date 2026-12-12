@@ -274,6 +274,9 @@ impl Org {
 
     /// The schema a schema-mode tenant lives in: `schema_name`, else the slug.
     pub(crate) fn effective_schema(&self) -> &str {
+        if self.storage_mode == StorageMode::Shared {
+            return self.schema_name.as_deref().unwrap_or(SHARED_SCHEMA);
+        }
         effective_schema(self.schema_name.as_deref(), &self.slug)
     }
 
@@ -481,7 +484,17 @@ pub enum StorageMode {
     /// (possibly on a different server). Strong isolation,
     /// per-tenant pools.
     Database,
+    /// Tenant data shares one set of tables in one schema of the
+    /// **registry** Postgres database ([`SHARED_SCHEMA`] unless
+    /// `schema_name` says otherwise). Every table there carries a
+    /// `tenant_id` column, and Postgres row-level security keeps each
+    /// tenant to its own rows: the tenant's connections set
+    /// `app.tenant_id` and run as a non-superuser role. Postgres only.
+    Shared,
 }
+
+/// The schema shared-mode tenants live in when `schema_name` is unset.
+pub const SHARED_SCHEMA: &str = "tenant_shared";
 
 /// Backend driver for a tenant's storage: [`Org::backend_kind`], stored as
 /// text. Reads also accept `pg`, `postgresql`, `mariadb` and `sqlite3`.
@@ -563,6 +576,9 @@ impl BackendKind {
             (Self::Sqlite, StorageMode::Schema) => Err(
                 "SQLite does not support schema mode — choose the database storage mode, \
                  which gives each tenant its own file",
+            ),
+            (_, StorageMode::Shared) => Err(
+                "shared mode needs Postgres row-level security — choose the database storage mode",
             ),
         }
     }

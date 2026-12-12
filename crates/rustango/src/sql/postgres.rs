@@ -482,6 +482,15 @@ impl Dialect for Postgres {
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
              WHERE i.indrelid = to_regclass($1) AND i.indisunique \
              AND NOT i.indisprimary AND i.indnkeyatts = 1 \
+             AND i.indpred IS NULL AND i.indexprs IS NULL \
+             UNION \
+             SELECT a.attname::text FROM pg_index i \
+             JOIN pg_class r ON r.oid = i.indrelid \
+             JOIN pg_attribute t ON t.attrelid = i.indrelid AND t.attnum = i.indkey[0] \
+             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[1] \
+             WHERE i.indrelid = to_regclass($1) AND i.indisunique \
+             AND NOT i.indisprimary AND i.indnkeyatts = 2 \
+             AND t.attname = 'tenant_id' AND r.relforcerowsecurity \
              AND i.indpred IS NULL AND i.indexprs IS NULL",
         )
     }

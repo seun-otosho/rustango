@@ -120,10 +120,19 @@ pub(super) async fn migrate_tenant_storage_cmd<W: Write + Send>(
             parsed.slug, parsed.target
         )));
     }
+    // ponytail: moving rows in or out of shared tables is not built yet;
+    // the copy below would take every shared tenant's rows with it.
+    if current == StorageMode::Shared || parsed.target == StorageMode::Shared {
+        return Err(TenancyError::Validation(format!(
+            "tenant `{}`: moving a tenant into or out of shared mode is not supported yet",
+            parsed.slug
+        )));
+    }
     // Secret references (`env://…`) resolve to connect; only the
     // reference is printed and stored (#2384).
     let (source_ref, source_url) = match current {
         StorageMode::Schema => (registry_url.to_owned(), registry_url.to_owned()),
+        StorageMode::Shared => unreachable!("refused above"),
         StorageMode::Database => (
             org.database_url.clone().unwrap_or_default(),
             pools.resolved_database_url(&org).await?,
@@ -132,6 +141,7 @@ pub(super) async fn migrate_tenant_storage_cmd<W: Write + Send>(
     let source_schema = match current {
         StorageMode::Schema => Some(SchemaName::existing(org.effective_schema())?),
         StorageMode::Database => None,
+        StorageMode::Shared => unreachable!("refused above"),
     };
     let target_schema = match parsed.target {
         StorageMode::Schema => Some(SchemaName::parse(crate::tenancy::org::effective_schema(
@@ -139,6 +149,7 @@ pub(super) async fn migrate_tenant_storage_cmd<W: Write + Send>(
             &parsed.slug,
         ))?),
         StorageMode::Database => None,
+        StorageMode::Shared => unreachable!("refused above"),
     };
     if let Some(schema) = &target_schema {
         let registry = pools.registry_pool();
@@ -199,6 +210,7 @@ pub(super) async fn migrate_tenant_storage_cmd<W: Write + Send>(
                 .map_err(TenancyError::Validation)?,
         ),
         StorageMode::Schema => None,
+        StorageMode::Shared => unreachable!("refused above"),
     };
 
     // 2. Every refusal before the tenant goes offline.
@@ -601,6 +613,7 @@ impl MoveCtx<'_> {
         let (database_url, schema_name) = match self.parsed.target {
             StorageMode::Database => (self.target_stored.clone(), None),
             StorageMode::Schema => (None, self.target_schema.map(|s| s.0.clone())),
+            StorageMode::Shared => unreachable!("refused above"),
         };
         let mut update = self
             .offline()

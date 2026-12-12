@@ -297,7 +297,7 @@ async fn purge_media<DB: Database>(
     let rows: Result<Vec<Media>, String> = async {
         match mode {
             // By name: with the schema gone, the search path reaches `public`.
-            StorageMode::Schema => {
+            StorageMode::Schema | StorageMode::Shared => {
                 if !schema_has_table(registry, org.effective_schema(), table).await? {
                     return Ok(Vec::new());
                 }
@@ -498,6 +498,9 @@ where
 enum DropPlan {
     /// No database to drop (schema mode).
     None,
+    /// Shared mode: delete the tenant's rows, keep the shared schema.
+    #[cfg(feature = "postgres")]
+    SharedRows,
     /// Made by rustango on a saved server: dropped by that server's admin.
     Server(ServerDrop),
     /// Brought by the operator, on Postgres: dropped through its own URL.
@@ -585,6 +588,11 @@ where
         .get()
         .copied()
         .ok_or_else(|| TenancyError::Validation("Org row has no PK".into()))?;
+    #[cfg(feature = "postgres")]
+    if mode == StorageMode::Shared {
+        // Other tenants' rows share these tables: never drop the schema.
+        return Ok((mode, id, DropPlan::SharedRows));
+    }
     if mode == StorageMode::Schema {
         refuse_shared_schema(registry, org.effective_schema(), id).await?;
         return Ok((mode, id, DropPlan::None));
@@ -889,6 +897,30 @@ where
                 return rep.fail(Step::DropSchema, e).await;
             }
             report.schema_dropped = Some(schema);
+            rep.ok(Step::DropSchema).await;
+        }
+        #[cfg(feature = "postgres")]
+        DropPlan::SharedRows => {
+            rep.started(Step::DropSchema).await;
+            let schema = org.effective_schema().to_owned();
+            let Some(pg) = (pools as &dyn std::any::Any)
+                .downcast_ref::<super::TenantPools<sqlx::Postgres>>()
+            else {
+                let e = TenancyError::Validation("shared mode needs a Postgres registry".into());
+                return rep.fail(Step::DropSchema, e).await;
+            };
+            // As the tenant itself: row-level security limits the delete to its rows.
+            let deleted = match pg.scoped_pool(org).await {
+                Ok(tenant) => super::shared::delete_tenant_rows(&tenant, &schema).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = deleted {
+                return rep.fail(Step::DropSchema, e).await;
+            }
+            pg.invalidate(&org.slug).await;
+            if let Err(e) = pg.drop_shared_tenant_role(org).await {
+                return rep.fail(Step::DropSchema, e).await;
+            }
             rep.ok(Step::DropSchema).await;
         }
         DropPlan::Server(s) => drop_server_database(s, report, rep).await?,

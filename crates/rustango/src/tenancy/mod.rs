@@ -108,6 +108,8 @@ pub mod password;
 pub mod permissions;
 mod pools;
 #[cfg(feature = "postgres")]
+pub(crate) mod shared;
+#[cfg(feature = "postgres")]
 pub(crate) mod schema_role;
 #[cfg(feature = "postgres")]
 pub use schema_role::{ROLE_SECRET_ENV, ROLE_SECRET_PREVIOUS_ENV};
@@ -216,7 +218,7 @@ pub use operator_totp::OperatorTotp;
 /// writes made by another process. Public so a deployment can poll it
 /// itself (e.g. to drive a custom cache) and so tests can assert on it.
 pub use org::generation as org_generation;
-pub use org::{BackendKind, Org, OrgGeneration, StorageMode};
+pub use org::{BackendKind, Org, OrgGeneration, StorageMode, SHARED_SCHEMA};
 pub use org_host::{
     add_host, list_for_org, normalize_hostname, remove_host, set_host_enabled, HostError, OrgHost,
     TenantHost,

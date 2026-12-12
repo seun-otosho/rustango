@@ -1174,13 +1174,14 @@ impl<DB: Database> TenantPools<DB> {
     pub async fn database_pool_for_org(&self, org: &Org) -> Result<TenantPool<DB>, TenancyError> {
         let mode = org.storage_mode;
         match mode {
-            StorageMode::Schema => Err(TenancyError::Validation(format!(
-                "org `{}` has `storage_mode = 'schema'` but TenantPools<{dbname}> is non-Postgres. \
+            StorageMode::Schema | StorageMode::Shared => Err(TenancyError::Validation(format!(
+                "org `{}` has `storage_mode = '{mode}'` but TenantPools<{dbname}> is non-Postgres. \
                  Schema-mode is a Postgres-only optimization (uses `SET search_path` — no \
                  equivalent on MySQL/SQLite). Switch this org to `storage_mode = 'database'` and \
                  set `database_url` to its dedicated database / file; isolation semantics are \
                  equivalent.",
                 org.slug,
+                mode = mode,
                 dbname = std::any::type_name::<DB>(),
             ))),
             StorageMode::Database => {
@@ -1644,7 +1645,7 @@ where
     async fn tenant_pool_dyn(&self, org: &Org) -> Result<crate::sql::Pool, TenancyError> {
         let mode = org.storage_mode;
         match mode {
-            StorageMode::Schema => {
+            StorageMode::Schema | StorageMode::Shared => {
                 #[cfg(feature = "postgres")]
                 {
                     // Only PG TenantPools<Postgres> can build a
@@ -1814,7 +1815,7 @@ impl TenantPools<sqlx::Postgres> {
     ) -> Result<TenantPool<sqlx::Postgres>, TenancyError> {
         let mode = org.storage_mode;
         match mode {
-            StorageMode::Schema => {
+            StorageMode::Schema | StorageMode::Shared => {
                 let schema = org.effective_schema().to_owned();
                 Ok(TenantPool::Schema {
                     schema,
@@ -1846,8 +1847,12 @@ impl TenantPools<sqlx::Postgres> {
         match self.pool_for_org(org).await? {
             // No cache: a pool per call would connect per request.
             // A tenant role logs in on its own, so it cannot borrow a registry connection.
+            // Never for a shared tenant: a borrowed registry connection
+            // has neither its role nor its tenant, so RLS would not apply.
             TenantPool::Schema { schema, registry }
-                if self.config.max_cached_scoped_pools == 0 && !self.config.schema_tenant_roles =>
+                if self.config.max_cached_scoped_pools == 0
+                    && !self.config.schema_tenant_roles
+                    && org.storage_mode != StorageMode::Shared =>
             {
                 // Two registry round trips per acquire; caching scoped pools avoids them.
                 let timeout = self.config.database_pool_acquire_timeout;
@@ -1883,10 +1888,15 @@ impl TenantPools<sqlx::Postgres> {
                 })?;
                 // The reset restores the connect-time `search_path`,
                 // undoing a handler's own `SET` before the next borrower.
+                let reset = if org.storage_mode == StorageMode::Shared {
+                    reset_pg_shared
+                } else {
+                    reset_pg_search_path
+                };
                 Ok(TenantConn {
                     inner: Some(conn),
                     schema: Some(schema),
-                    reset: Some(reset_pg_search_path),
+                    reset: Some(reset),
                 })
             }
             // Uncached, each call builds its own pool, so none is shared.
@@ -1995,7 +2005,7 @@ impl TenantPools<sqlx::Postgres> {
                 PoolUse::Held => self.config.scoped_held_pool_max_connections,
             };
             let (scoped, on_previous) = self
-                .build_scoped_pool(&path, &registry, &schema, max)
+                .build_scoped_pool(&path, &registry, &schema, max, org)
                 .await?;
             tracing::info!(
                 target: "rustango::tenancy::pools",
@@ -2066,10 +2076,30 @@ impl TenantPools<sqlx::Postgres> {
         registry: &PgPool,
         schema: &str,
         max: u32,
+        org: &Org,
     ) -> Result<(PgPool, bool), TenancyError> {
         let base = (*registry.connect_options())
             .clone()
             .options([("search_path", path.startup_option())]);
+        if org.storage_mode == StorageMode::Shared {
+            // The login is the tenant: row-level security maps it to its rows.
+            let role = self.shared_tenant_role(org).await?;
+            self.ensure_shared_tenant_role(org, &role, path).await?;
+            // ponytail: one round trip per release; a handler's own `SET`
+            // must not reach the next borrower. No previous-secret fallback
+            // yet: rotate shared tenants with `ensure-tenant-roles` first.
+            let pool = scoped_pool_options(&self.config, max)
+                .after_release(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::Executor::execute(&mut *conn, "RESET ALL").await?;
+                        Ok(true)
+                    })
+                })
+                .connect_with(role.login(base))
+                .await
+                .map_err(|e| super::schema_role::login_error(&role, e))?;
+            return Ok((pool, false));
+        }
         let Some(role) = self.tenant_role(schema).await? else {
             return Ok((
                 scoped_pool_options(&self.config, max)
@@ -2203,6 +2233,46 @@ impl TenantPools<sqlx::Postgres> {
         let extensions = &unchecked.path.schemas[1..];
         super::schema_role::ensure(&self.registry, &role, schema, extensions).await?;
         Ok(Some(role.name))
+    }
+
+    /// A shared tenant's login role: keyed by its org id, not its schema,
+    /// which every shared tenant has in common. Always on: in shared mode the
+    /// login is what keeps tenants apart.
+    pub(crate) async fn shared_tenant_role(
+        &self,
+        org: &Org,
+    ) -> Result<super::schema_role::TenantRole, TenancyError> {
+        let secret = &self.role_secrets()?.current;
+        let database = self.database_name().await?;
+        let key = super::shared::role_key(org)?;
+        Ok(super::schema_role::TenantRole::derive(secret, database, &key))
+    }
+
+    /// Create or refresh `role` with rows in the shared schema, map it to
+    /// `org`'s tenant id, and keep the role map out of its reach.
+    async fn ensure_shared_tenant_role(
+        &self,
+        org: &Org,
+        role: &super::schema_role::TenantRole,
+        path: &TenantSearchPath,
+    ) -> Result<(), TenancyError> {
+        let schema = org.effective_schema();
+        if !super::schema_role::can_use(&self.registry, role, schema).await? {
+            super::schema_role::ensure(&self.registry, role, schema, &path.schemas[1..]).await?;
+        }
+        super::shared::map_role(&self.registry, schema, &role.name, super::shared::tenant_id(org)?)
+            .await?;
+        // `ensure` grants every table in the schema; the map is not a tenant's.
+        super::shared::deny_map(&self.registry, schema, &role.name).await?;
+        Ok(())
+    }
+
+    /// Unmap and drop a purged shared tenant's login role.
+    pub(crate) async fn drop_shared_tenant_role(&self, org: &Org) -> Result<(), TenancyError> {
+        let schema = org.effective_schema();
+        super::shared::unmap_tenant(&self.registry, schema, super::shared::tenant_id(org)?).await?;
+        let role = self.shared_tenant_role(org).await?;
+        super::schema_role::drop_role(&self.registry, &role.name).await
     }
 
     /// Drop `schema`'s role, if one exists; for a schema that is gone.
@@ -2861,6 +2931,15 @@ fn reset_pg_search_path(
     conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(reset_or_close(conn, "RESET search_path"))
+}
+
+/// A shared tenant's connection goes back with every session setting at its
+/// startup value, its `search_path` among them.
+#[cfg(feature = "postgres")]
+fn reset_pg_shared(
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(reset_or_close(conn, "RESET ALL"))
 }
 
 /// Run `reset` on a released connection; close it when that fails.
